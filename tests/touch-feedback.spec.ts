@@ -157,15 +157,20 @@ test("touch selection animates briefly without hover, then the canvas sleeps", a
     const idle = await page.evaluate(() => ({ ...window.touchFeedback }));
     expect(idle.pointerMoves).toBe(0);
     expect(idle.paints).toBe(0);
+    const resting = () => page.evaluate(() => document.body.classList.contains("resting"));
+    expect(await resting()).toBe(true);
     await tap(page, initialPositions[4]);
     await expect(page.locator("#message")).toContainText("Fire selected");
     const before = await page.evaluate(() => window.touchFeedback.paints);
-    await page.clock.runFor(1000);
+    await page.clock.runFor(100);
+    expect(await resting()).toBe(false);
+    await page.clock.runFor(900);
+    expect(await resting()).toBe(true);
     const selected = await page.evaluate(() => ({ ...window.touchFeedback }));
     expect(selected.pointerMoves).toBe(0);
     expect(selected.paints - before).toBeGreaterThanOrEqual(6);
-    expect(selected.paints - before).toBeLessThanOrEqual(16);
-    // The fixed cosmetic seed chooses squash/stretch, not uniform enlargement.
+    expect(selected.paints - before).toBeLessThanOrEqual(32);
+    // The jump squashes and stretches; it is not a uniform enlargement.
     expect(selected.poses.some((pose) => pose.a > 1.02 && pose.d < 0.98)).toBe(true);
     expect(selected.poses.some((pose) => pose.a < 0.98 && pose.d > 1.02)).toBe(true);
     await page.clock.runFor(10000);

@@ -1,15 +1,31 @@
 import { CharacterArt } from "./characters";
 import { ConnectionEffect, ConnectionSprites } from "./connection-effect";
+import type { ParticleMotion } from "./element-particles";
 import {
     ALL_VALID_POSITIONS,
     cellIndex,
     GRID_SIZE,
     HEX_RADIUS,
     JOKER_COLOR,
+    MIN_MATCH,
     type CellColor,
     type Grid,
     type Position,
 } from "./game";
+import {
+    clamp01,
+    hopPose,
+    LAND_MS,
+    landPose,
+    planHops,
+    refusePose,
+    REST,
+    SELECT_MS,
+    selectPose,
+    travelEase,
+    type Pose,
+} from "./motion";
+import { Shockwave } from "./shockwave";
 
 interface CellTheme {
     core: string;
@@ -20,9 +36,11 @@ interface CellTheme {
 
 const SQRT3 = Math.sqrt(3);
 const BOARD_PADDING = 3;
-// Includes the largest silhouette, shadow, breathing and selection bounce.
-// The complete animated character stays inside the hex well's apothem.
-const CREATURE_SCALE = 0.6;
+// A resting creature fits its well. Jumps and exits may reach into neighboring wells.
+const SPRITE_SCALE = 1.64;
+const ARRIVE_MS = 222;
+const TRAIL_LIFE_MS = 520;
+const TRAIL_INTERVAL_MS = 40;
 
 export const FRAME_MS = 1000 / 60;
 const MAX_DPR = 2; // dpr 3 costs 2.25x the fill work of dpr 2 for no visible gain on a game board
@@ -79,6 +97,20 @@ const JOKER_THEME: CellTheme = {
     nucleus: "#d6a72f",
 };
 
+interface TrailParticle {
+    x: number;
+    y: number;
+    vx: number;
+    vy: number;
+    ageMs: number;
+    color: CellColor;
+    motion: ParticleMotion;
+}
+
+function themeOf(color: CellColor): CellTheme {
+    return color === JOKER_COLOR ? JOKER_THEME : CELL_THEMES[color % CELL_THEMES.length];
+}
+
 export class Renderer {
     private canvas: HTMLCanvasElement;
     private ctx: CanvasRenderingContext2D;
@@ -111,21 +143,25 @@ export class Renderer {
     private previewPath: Position[] | null = null;
     private hoverBlocked = false;
     private selectedPos: Position | null = null;
-    private selectionProgress = 1;
-    private selectionGreeting = { tilt: 0, squash: 0 };
+    private selectionMs = Infinity;
     private blockedFeedback: { pos: Position; progress: number } | null = null;
-    private wiggleCycle = -1;
-    private glintCycle = -1;
-    private wiggleCell = -1;
-    private glintCell = -1;
-    private pathAnim: { path: Position[]; progress: number; elapsedMs: number; color: CellColor } | null = null;
-    private spawnAnim: { keys: Set<number>; progress: number } | null = null;
+    private landing: { index: number; ms: number } | null = null;
+    private pathAnim: {
+        path: Position[];
+        elapsedMs: number;
+        durationMs: number;
+        stride: number;
+        lean: number;
+        color: CellColor;
+    } | null = null;
+    private spawnAnim: { keys: Set<number>; ms: number } | null = null;
     private removeAnim: ConnectionEffect | null = null;
     private clearAfterglow: ConnectionEffect | null = null;
+    private shockwave: Shockwave | null = null;
 
-    /** Trail particles emitted during path movement */
-    private trailParticles: { x: number; y: number; vx: number; vy: number; life: number; color: string }[] = [];
-    private trailEmitAccum = 0;
+    /** Elemental particles left behind by a moving creature. */
+    private trailParticles: TrailParticle[] = [];
+    private trailEmitMs = 0;
 
     onAnimationComplete: (() => void) | null = null;
     onInvalidate: (() => void) | null = null;
@@ -302,16 +338,7 @@ export class Renderer {
     setSelected(pos: Position | null) {
         this.selectedPos = pos;
         this.blockedFeedback = null;
-        this.selectionProgress = pos && !this.reducedMotion ? 0 : 1;
-        if (this.selectionProgress === 0) {
-            // Pick once per selection, not per frame. Both gestures use the existing
-            // 320 ms pulse and return to the original pose without delaying input.
-            const tilt = Math.random() < 0.5;
-            const direction = Math.random() < 0.5 ? -1 : 1;
-            const strength = 0.8 + Math.random() * 0.2;
-            this.selectionGreeting.tilt = tilt ? direction * 0.12 * strength : 0;
-            this.selectionGreeting.squash = tilt ? 0 : 0.075 * strength;
-        }
+        this.selectionMs = pos && !this.reducedMotion ? 0 : Infinity;
         this.resetClock();
         this.setHover(null);
     }
@@ -336,7 +363,9 @@ export class Renderer {
         this.reducedMotion = reduced;
         if (reduced) {
             this.clearAfterglow = null;
-            this.selectionProgress = 1;
+            this.shockwave = null;
+            this.landing = null;
+            this.selectionMs = Infinity;
         }
         this.onInvalidate?.();
         this.trailParticles = [];
@@ -354,8 +383,9 @@ export class Renderer {
         this.spawnAnim = null;
         this.removeAnim = null;
         this.clearAfterglow = null;
+        this.shockwave = null;
+        this.landing = null;
         this.trailParticles = [];
-        this.trailEmitAccum = 0;
         this.setSelected(null);
     }
 
@@ -368,24 +398,30 @@ export class Renderer {
 
     startPathAnimation(path: Position[], color: CellColor) {
         this.blockedFeedback = null;
+        this.landing = null;
+        this.trailEmitMs = 0;
         this.resetClock();
         this.canvas.setAttribute("aria-busy", "true");
-        this.pathAnim = { path, progress: 0, elapsedMs: 0, color };
+        this.pathAnim = { path, elapsedMs: 0, ...planHops(path.length - 1), lean: 0, color };
         this.onInvalidate?.();
     }
 
     startSpawnAnimation(positions: Position[]) {
         this.resetClock();
         this.canvas.setAttribute("aria-busy", "true");
-        this.spawnAnim = { keys: new Set(positions.map(cellIndex)), progress: 0 };
+        this.spawnAnim = { keys: new Set(positions.map(cellIndex)), ms: 0 };
         this.onInvalidate?.();
     }
 
-    startRemoveAnimation(positions: Set<number>, grid: Grid, origin?: Position) {
+    startRemoveAnimation(positions: Set<number>, grid: Grid, origin?: Position, combo = 1) {
         this.resetClock();
         this.canvas.setAttribute("aria-busy", "true");
         this.removeAnim = new ConnectionEffect(positions, grid, origin);
-        this.trailParticles = [];
+        const colors = [...positions].map((index) => grid[Math.floor(index / GRID_SIZE)][index % GRID_SIZE].color);
+        const color = colors.find((candidate) => candidate !== JOKER_COLOR) ?? JOKER_COLOR;
+        // A combo counts as one extra creature.
+        const extra = positions.size - MIN_MATCH + (combo > 1 ? 1 : 0);
+        this.shockwave = extra > 0 && !this.reducedMotion ? new Shockwave(positions, extra, themeOf(color).core) : null;
         this.onInvalidate?.();
     }
 
@@ -398,27 +434,23 @@ export class Renderer {
     isBusy(): boolean {
         return (
             this.isAnimating() ||
-            this.selectionProgress < 1 ||
+            this.isSelecting() ||
             this.blockedFeedback !== null ||
+            this.landing !== null ||
             this.clearAfterglow !== null ||
+            this.shockwave !== null ||
             this.trailParticles.length > 0
         );
     }
 
-    private chooseIdleActors(grid: Grid) {
-        const seconds = this.timeT / 2;
-        const wiggle = Math.floor((seconds + 14) / 28);
-        const glint = Math.floor((seconds + 22) / 41);
-        if (wiggle === this.wiggleCycle && glint === this.glintCycle) return;
-        const occupied = this.validPositions.filter((pos) => grid[pos.row][pos.col].color >= 0);
-        if (wiggle !== this.wiggleCycle) {
-            this.wiggleCell = occupied.length ? cellIndex(occupied[(wiggle * 11 + 3) % occupied.length]) : -1;
-            this.wiggleCycle = wiggle;
-        }
-        if (glint !== this.glintCycle) {
-            this.glintCell = occupied.length ? cellIndex(occupied[(glint * 7 + 1) % occupied.length]) : -1;
-            this.glintCycle = glint;
-        }
+    /** Creatures move at 60 fps. Fading trails and glows cost half as much. */
+    frameRate(): number {
+        if (this.isAnimating() || this.isSelecting() || this.landing || this.blockedFeedback) return 60;
+        return this.isBusy() ? 30 : 0;
+    }
+
+    private isSelecting(): boolean {
+        return this.selectedPos !== null && this.selectionMs < SELECT_MS;
     }
 
     draw(grid: Grid, now = performance.now()) {
@@ -427,11 +459,9 @@ export class Renderer {
         const dtMs = this.lastNow === null ? FRAME_MS : Math.min(100, Math.max(0, now - this.lastNow));
         this.lastNow = now;
         this.dtF = dtMs / FRAME_MS;
-        // Fixed creature poses avoid continuously growing the sprite cache.
         // Hover repaints must not be the clock for creature motion. Advance only
-        // during bounded effects; no idle timer or perpetual animation loop.
+        // during bounded effects; there is no perpetual animation loop.
         if (!this.reducedMotion && this.isBusy()) this.timeT += (dtMs / 1000) * 2;
-        this.chooseIdleActors(grid);
 
         const ctx = this.ctx;
         ctx.clearRect(0, 0, this.boardSize, this.boardSize);
@@ -458,48 +488,68 @@ export class Renderer {
 
             const clearing = this.removeAnim?.appearance(idx, this.reducedMotion);
             if (clearing) {
-                ctx.save();
-                ctx.translate(center.x, center.y - clearing.lift * this.hexRadius);
-                ctx.scale(1 / clearing.stretch, clearing.stretch);
-                this.drawMicroCell(0, 0, color, clearing.alpha, clearing.scale, false, seed);
-                ctx.restore();
+                this.drawCreature(center.x, center.y, color, clearing, clearing.alpha, seed);
                 continue;
             }
 
             if (pathDest && pathDest.row === pos.row && pathDest.col === pos.col) continue;
 
-            if (this.spawnAnim && this.spawnAnim.keys.has(idx)) {
-                this.drawMicroCell(
-                    center.x,
-                    center.y,
-                    color,
-                    this.spawnAnim.progress,
-                    this.reducedMotion ? 1 : this.spawnAnim.progress,
-                    false,
-                    seed,
-                );
+            if (this.spawnAnim?.keys.has(idx)) {
+                const progress = clamp01(this.spawnAnim.ms / ARRIVE_MS);
+                const pose = this.reducedMotion ? REST : { ...REST, width: progress, height: progress };
+                this.drawCreature(center.x, center.y, color, pose, progress, seed);
                 continue;
             }
 
-            const selected = this.selectedPos?.row === pos.row && this.selectedPos?.col === pos.col;
-            this.drawMicroCell(center.x, center.y, color, 1, 1, selected, seed);
+            const selected = this.selectedPos !== null && cellIndex(this.selectedPos) === idx;
+            if (selected) this.drawSelectionHalo(center.x, center.y, color);
+            this.drawCreature(center.x, center.y, color, this.restingPose(idx, selected), 1, seed);
         }
 
-        if (this.pathAnim && this.pathAnim.path.length > 0) {
-            const p = this.interpolatedPathPosition(
-                this.pathAnim.path,
-                this.reducedMotion ? 1 : this.pathAnim.progress,
-            );
-            if (!this.reducedMotion) this.emitTrailParticles(p.x, p.y, this.pathAnim.color);
-            this.drawMicroCell(p.x, p.y, this.pathAnim.color, 1, 1, true, 0);
-        }
+        if (this.pathAnim) this.drawTraveller(this.pathAnim);
 
         this.updateAndDrawTrailParticles();
         this.clearAfterglow?.draw(ctx, this.centers, this.hexRadius, this.reducedMotion, this.connectionSprites);
         this.removeAnim?.draw(ctx, this.centers, this.hexRadius, this.reducedMotion, this.connectionSprites);
+        this.shockwave?.draw(ctx, this.centers, this.hexRadius);
 
         this.updateAnimations();
         ctx.restore();
+    }
+
+    private restingPose(index: number, selected: boolean): Readonly<Pose> {
+        if (this.reducedMotion) return REST;
+        if (selected) {
+            const pose = selectPose(this.selectionMs);
+            if (!this.blockedFeedback) return pose;
+            const refusal = refusePose(this.blockedFeedback.progress);
+            return { ...pose, x: refusal.x, turn: pose.turn + refusal.turn };
+        }
+        return this.landing?.index === index ? landPose(this.landing.ms) : REST;
+    }
+
+    private drawTraveller(animation: NonNullable<typeof this.pathAnim>) {
+        const { path, color, stride } = animation;
+        const segments = path.length - 1;
+        const progress = this.pathProgress(animation);
+        const p = this.interpolatedPathPosition(path, progress);
+        this.drawSelectionHalo(p.x, p.y, color);
+        if (this.reducedMotion) {
+            this.drawCreature(p.x, p.y, color, REST, 1, 0);
+            return;
+        }
+        const segment = Math.min(Math.floor(progress * segments), segments - 1);
+        const run = this.centerOf(path[segment + 1]).x - this.centerOf(path[segment]).x;
+        const target = (run / (SQRT3 * this.hexRadius)) * 0.105;
+        animation.lean += (target - animation.lean) * Math.min(1, (this.dtF * FRAME_MS) / 60);
+        const pose = hopPose(progress * segments, segments, stride, animation.lean);
+        this.emitTrailParticles(p.x, p.y - pose.lift * this.hexRadius * 0.6, color);
+        this.drawCreature(p.x, p.y, color, pose, 1, 0);
+    }
+
+    private pathProgress(animation: NonNullable<typeof this.pathAnim>): number {
+        if (this.reducedMotion) return 1;
+        return travelEase(clamp01(animation.elapsedMs / animation.durationMs));
     }
 
     private drawCenterEmblem() {
@@ -634,7 +684,8 @@ export class Renderer {
     private drawMoveFeedback() {
         const animation = this.pathAnim;
         if (!animation?.path.length) return;
-        const { path, progress, elapsedMs } = animation;
+        const { path, elapsedMs } = animation;
+        const progress = this.pathProgress(animation);
         const ctx = this.ctx;
         const start = this.centerOf(path[0]);
         const destination = this.centerOf(path[path.length - 1]);
@@ -697,8 +748,8 @@ export class Renderer {
     }
 
     /** A cached, soft-edged ring leaves the character itself unobscured. */
-    private drawSelectionHalo(cx: number, cy: number, color: CellColor, alpha: number) {
-        const theme = color === JOKER_COLOR ? JOKER_THEME : CELL_THEMES[color % CELL_THEMES.length];
+    private drawSelectionHalo(cx: number, cy: number, color: CellColor) {
+        const theme = themeOf(color);
         let sprite = this.selectionHaloCache.get(theme.core);
         if (!sprite) {
             sprite = document.createElement("canvas");
@@ -715,79 +766,68 @@ export class Renderer {
             ctx.fillRect(0, 0, 128, 128);
             this.selectionHaloCache.set(theme.core, sprite);
         }
-        const pulse =
-            !this.reducedMotion && this.selectedPos && this.selectionProgress < 1
-                ? Math.sin(this.selectionProgress * Math.PI)
-                : 0;
+        const pulse = this.isSelecting() ? Math.sin(clamp01(this.selectionMs / SELECT_MS) * Math.PI) : 0;
         const radius = this.hexRadius * 0.9;
         this.ctx.save();
-        this.ctx.globalAlpha = alpha * (0.85 + pulse * 0.15);
+        this.ctx.globalAlpha = 0.85 + pulse * 0.15;
         this.ctx.drawImage(sprite, cx - radius, cy - radius, radius * 2, radius * 2);
         this.ctx.restore();
     }
 
-    /** Emit sparkle particles at the moving cell's current position (~1.5/frame at 60fps) */
     private emitTrailParticles(cx: number, cy: number, color: CellColor) {
-        const theme = color === JOKER_COLOR ? JOKER_THEME : CELL_THEMES[color % CELL_THEMES.length];
-        this.trailEmitAccum += 1.5 * this.dtF;
-        const count = Math.floor(this.trailEmitAccum);
-        this.trailEmitAccum -= count;
-        for (let i = 0; i < count; i++) {
+        this.trailEmitMs += this.dtF * FRAME_MS;
+        for (; this.trailEmitMs >= TRAIL_INTERVAL_MS; this.trailEmitMs -= TRAIL_INTERVAL_MS) {
             const angle = Math.random() * Math.PI * 2;
-            const speed = 0.3 + Math.random() * 0.8;
+            const speed = (0.2 + Math.random() * 0.5) * this.hexRadius;
             this.trailParticles.push({
-                x: cx + (Math.random() - 0.5) * 4,
-                y: cy + (Math.random() - 0.5) * 4,
+                x: cx + (Math.random() - 0.5) * this.hexRadius * 0.5,
+                y: cy + (Math.random() - 0.5) * this.hexRadius * 0.5,
                 vx: Math.cos(angle) * speed,
                 vy: Math.sin(angle) * speed,
-                life: 1.0,
-                color: Math.random() > 0.4 ? theme.core : theme.membrane,
+                ageMs: 0,
+                color,
+                motion: {
+                    phase: angle,
+                    spin: Math.random() < 0.5 ? -1.5 : 1.5,
+                    rise: 1.5,
+                    flutter: 1,
+                    flutterRate: 1.4,
+                },
             });
         }
     }
 
-    /** Update and render trail sparkle particles */
     private updateAndDrawTrailParticles() {
         const ctx = this.ctx;
-        const decay = 0.025 * this.dtF;
-        const friction = 0.96 ** this.dtF;
-        for (let i = this.trailParticles.length - 1; i >= 0; i--) {
-            const p = this.trailParticles[i];
-            p.x += p.vx * this.dtF;
-            p.y += p.vy * this.dtF;
-            p.vx *= friction;
-            p.vy *= friction;
-            p.life -= decay;
-            if (p.life <= 0) {
-                this.trailParticles.splice(i, 1);
-                continue;
-            }
-
-            const r = 1.5 + p.life * 2.5;
-            const alpha = p.life * 0.7;
-
-            // Soft glow (cached sprite instead of per-particle gradient)
-            const glowR = r * 2.5;
-            ctx.globalAlpha = alpha;
-            ctx.drawImage(this.getGlowSprite(p.color), p.x - glowR, p.y - glowR, glowR * 2, glowR * 2);
-
-            // Bright core
-            ctx.globalAlpha = alpha * 0.8;
-            ctx.fillStyle = "#ffffff";
-            ctx.beginPath();
-            ctx.arc(p.x, p.y, r * 0.5, 0, Math.PI * 2);
-            ctx.fill();
+        const dtMs = this.dtF * FRAME_MS;
+        this.trailParticles = this.trailParticles.filter((particle) => (particle.ageMs += dtMs) < TRAIL_LIFE_MS);
+        for (const particle of this.trailParticles) {
+            const t = particle.ageMs / TRAIL_LIFE_MS;
+            const seconds = particle.ageMs / 1000;
+            ctx.globalAlpha = 0.9 * (1 - t);
+            this.connectionSprites.particles.draw(
+                ctx,
+                particle.color,
+                particle.x + particle.vx * seconds,
+                particle.y + particle.vy * seconds,
+                this.hexRadius,
+                t,
+                particle.motion,
+            );
         }
         ctx.globalAlpha = 1;
     }
 
     private updateAnimations() {
         let finished = false;
+        const dtMs = this.dtF * FRAME_MS;
         // Selection feedback is visual only: never lock input or complete a game phase.
-        this.selectionProgress = Math.min(1, this.selectionProgress + (this.dtF * FRAME_MS) / 320);
+        this.selectionMs += dtMs;
+        if (this.landing && (this.landing.ms += dtMs) >= LAND_MS) this.landing = null;
+        if (this.shockwave?.advance(dtMs)) this.shockwave = null;
 
         if (this.blockedFeedback) {
-            this.blockedFeedback.progress += (this.dtF * FRAME_MS) / 420;
+            this.blockedFeedback.progress += dtMs / 420;
             if (this.blockedFeedback.progress >= 1) {
                 // A mouse preview during the fade must not leave this hex amber.
                 if (this.hoverPos && cellIndex(this.hoverPos) === cellIndex(this.blockedFeedback.pos))
@@ -797,30 +837,29 @@ export class Renderer {
         }
 
         if (this.clearAfterglow) {
-            this.clearAfterglow.advance(this.dtF * FRAME_MS);
+            this.clearAfterglow.advance(dtMs);
             if (this.clearAfterglow.finished) this.clearAfterglow = null;
         }
 
         if (this.pathAnim) {
-            this.pathAnim.elapsedMs += this.dtF * FRAME_MS;
-            const segments = Math.max(1, this.pathAnim.path.length - 1);
-            // Slower movement: ~60% of original speed
-            this.pathAnim.progress += Math.min(0.065, 0.4 / segments) * this.dtF;
-            if (this.pathAnim.progress >= 1) {
+            this.pathAnim.elapsedMs += dtMs;
+            if (this.pathAnim.elapsedMs >= this.pathAnim.durationMs) {
+                const destination = this.pathAnim.path[this.pathAnim.path.length - 1];
+                if (!this.reducedMotion) this.landing = { index: cellIndex(destination), ms: 0 };
                 this.pathAnim = null;
                 finished = true;
             }
         }
 
         if (this.spawnAnim) {
-            this.spawnAnim.progress += 0.075 * this.dtF;
-            if (this.spawnAnim.progress >= 1) {
+            this.spawnAnim.ms += dtMs;
+            if (this.spawnAnim.ms >= ARRIVE_MS) {
                 this.spawnAnim = null;
                 finished = true;
             }
         }
 
-        if (this.removeAnim?.advance(this.dtF * FRAME_MS)) {
+        if (this.removeAnim?.advance(dtMs)) {
             // Keep only the latest tail, bounded even during successive clears.
             this.clearAfterglow = this.reducedMotion ? null : this.removeAnim;
             this.removeAnim = null;
@@ -833,66 +872,26 @@ export class Renderer {
         }
     }
 
-    private drawMicroCell(
-        cx: number,
-        cy: number,
-        color: CellColor,
-        alpha: number,
-        scale: number,
-        selected = false,
-        phaseSeed = 0,
-    ) {
+    /** Draw a creature standing at (cx, cy), with a ground shadow that shrinks as it rises. */
+    private drawCreature(cx: number, cy: number, color: CellColor, pose: Readonly<Pose>, alpha: number, seed: number) {
         const ctx = this.ctx;
-        const radius = this.hexRadius * CREATURE_SCALE * scale;
-
-        const bob = this.reducedMotion ? 0 : Math.sin(this.timeT + (cx + cy) * 0.01) * radius * 0.012;
-        cy += bob;
-
-        if (selected) this.drawSelectionHalo(cx, cy, color, alpha);
-        ctx.globalAlpha = alpha;
-
-        // The atlas has a 110px safe radius in each 256px tile. Including
-        // breathing, bounce and bob, the artwork stays inside the hex well.
-        const size = this.hexRadius * 1.64 * scale;
+        const radius = this.hexRadius;
         ctx.save();
         ctx.translate(cx, cy);
-        if (selected && this.selectedPos && !this.pathAnim && !this.reducedMotion && this.selectionProgress < 1) {
-            // Transform only the sprite; its selection halo stays still. Squared
-            // sine eases both endpoints, so the final pose settles without a snap.
-            const envelope = Math.sin(this.selectionProgress * Math.PI) ** 2;
-            ctx.rotate(this.selectionGreeting.tilt * envelope);
-            const squash = this.selectionGreeting.squash * Math.sin(this.selectionProgress * Math.PI * 2) * envelope;
-            ctx.scale(1 + squash, 1 - squash);
+        if (pose.lift > 0.02) {
+            const spread = Math.max(0.4, 1 - pose.lift * 0.8);
+            ctx.globalAlpha = alpha * 0.4;
+            ctx.fillStyle = "#02060f";
+            ctx.beginPath();
+            ctx.ellipse(0, radius * 0.56, radius * 0.44 * spread, radius * 0.13 * spread, 0, 0, Math.PI * 2);
+            ctx.fill();
         }
-        const personalTime = this.timeT + phaseSeed * 1.37;
-        if (!this.reducedMotion && !this.isBusy() && phaseSeed === this.wiggleCell) {
-            // One character gets a small greeting every 28 seconds.
-            // There is no continuous rotation or whole-board dance.
-            const age = (this.timeT / 2 + 14) % 28;
-            if (age < 1.2) ctx.rotate(Math.sin((age / 1.2) * Math.PI) * Math.sin(age * Math.PI * 4) * 0.07);
-        }
-        const breathe = this.reducedMotion ? 0 : Math.sin(personalTime + color * 0.8) * 0.012;
-        ctx.scale(1 + breathe, 1 - breathe);
-        this.art.draw(ctx, color, 0, 0, size);
-        if (!this.reducedMotion && !this.isBusy() && phaseSeed === this.glintCell) {
-            const age = (this.timeT / 2 + 22) % 41;
-            if (age < 0.85) {
-                ctx.globalAlpha *= Math.sin((age / 0.85) * Math.PI) * 0.5;
-                ctx.strokeStyle = "#fff9df";
-                ctx.lineWidth = 0.65;
-                const x = -radius * 0.12,
-                    y = -radius * 0.22,
-                    ray = radius * 0.13;
-                ctx.beginPath();
-                ctx.moveTo(x - ray, y);
-                ctx.lineTo(x + ray, y);
-                ctx.moveTo(x, y - ray);
-                ctx.lineTo(x, y + ray);
-                ctx.stroke();
-            }
-        }
+        ctx.globalAlpha = alpha;
+        ctx.translate(pose.x * radius, -pose.lift * radius);
+        ctx.rotate(pose.turn);
+        const breathe = this.reducedMotion ? 0 : Math.sin(this.timeT + seed * 1.37 + color * 0.8) * 0.012;
+        ctx.scale(pose.width * (1 + breathe), pose.height * (1 - breathe));
+        this.art.draw(ctx, color, 0, 0, radius * SPRITE_SCALE);
         ctx.restore();
-
-        ctx.globalAlpha = 1;
     }
 }

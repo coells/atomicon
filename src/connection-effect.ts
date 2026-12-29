@@ -1,5 +1,6 @@
 import { ElementParticles, type ParticleMotion } from "./element-particles";
 import { cellIndex, GRID_SIZE, JOKER_COLOR, MIN_MATCH, type Grid, type Position } from "./game";
+import { clamp01 as clamp, smooth, type Pose } from "./motion";
 
 export const CONNECTION_DURATION_MS = 620;
 // The last part is decoration only; the next move need not wait for it.
@@ -72,8 +73,6 @@ export function planConnections(positions: Set<number>, grid: Grid, origin?: Pos
     return { stones, connections };
 }
 
-const clamp = (value: number) => Math.max(0, Math.min(1, value));
-
 /** Smooth, seeded noise: no random-number consumption or harsh flicker per frame. */
 function noise(seed: number) {
     const value = Math.sin(seed * 127.1 + 311.7) * 43758.5453;
@@ -142,12 +141,74 @@ export class ConnectionSprites {
     }
 }
 
-interface ClearAppearance {
+interface ClearAppearance extends Pose {
     alpha: number;
-    scale: number;
-    stretch: number;
-    lift: number;
 }
+
+// Share of each stone's own timeline spent charging before it leaves the board.
+const CHARGE = 0.4;
+const MAX_PARTICLES = 96;
+
+function resize(appearance: ClearAppearance, scale: number) {
+    appearance.width *= scale;
+    appearance.height *= scale;
+}
+
+/** How each creature leaves, in CHARACTER_NAMES order. Exit progress runs from 0 to 1. */
+const EXITS: readonly ((appearance: ClearAppearance, exit: number) => void)[] = [
+    // Fire flares into a tall flame.
+    (a, t) => {
+        a.width *= 1 - 0.3 * t;
+        a.height *= 1 + 0.4 * t;
+        a.lift = 0.22 * t;
+        a.alpha = 1 - t * t;
+    },
+    // Ice holds, then breaks at once; the shards carry the rest.
+    (a, t) => {
+        resize(a, 1 + 0.08 * clamp(t / 0.2));
+        a.alpha = 1 - clamp((t - 0.1) / 0.3);
+    },
+    // Leaf spirals up and away.
+    (a, t) => {
+        resize(a, 1 - 0.5 * t);
+        a.turn = 2.4 * t * t;
+        a.x = 0.15 * Math.sin(t * Math.PI * 1.5);
+        a.lift = 0.3 * t;
+        a.alpha = 1 - t ** 3;
+    },
+    // Sun swells as it fades.
+    (a, t) => {
+        resize(a, 1 + 0.2 * t);
+        a.turn = 0.5 * t;
+        a.alpha = 1 - smooth(t);
+    },
+    // Shadow is drawn inward.
+    (a, t) => {
+        resize(a, 1 - 0.7 * t * t);
+        a.turn = -1.8 * t * t;
+        a.alpha = 1 - clamp((t - 0.4) / 0.6);
+    },
+    // Blossom sways apart.
+    (a, t) => {
+        resize(a, 1 - 0.15 * t);
+        a.turn = 0.15 * Math.sin(t * Math.PI * 2);
+        a.lift = 0.09 * Math.sin(t * Math.PI);
+        a.alpha = 1 - smooth(clamp(t / 0.8));
+    },
+    // Golem crumbles into the well.
+    (a, t) => {
+        a.width *= 1 + 0.1 * t;
+        a.height *= 1 - 0.35 * t;
+        a.lift = -0.18 * t * t;
+        a.alpha = 1 - smooth(t);
+    },
+    // Cosmic wildcard spins out.
+    (a, t) => {
+        resize(a, 1 + 0.15 * Math.sin(t * Math.PI) - 0.4 * t);
+        a.turn = 2.4 * t;
+        a.alpha = 1 - t * t;
+    },
+];
 
 interface ClearParticle {
     trajectory: { start: Point; linear: Point; quadratic: Point; cubic: Point };
@@ -185,7 +246,7 @@ interface ConnectionVisual {
     branchSide: number;
 }
 
-/** One bounded charge → bounce → dissolve, followed by a non-blocking afterglow. */
+/** One bounded charge → swell → exit, followed by a non-blocking afterglow. */
 export class ConnectionEffect {
     private stones = new Map<number, StoneVisual>();
     private connections: ConnectionVisual[];
@@ -196,10 +257,10 @@ export class ConnectionEffect {
     constructor(positions: Set<number>, grid: Grid, origin?: Position) {
         const plan = planConnections(positions, grid, origin);
         const seed = Math.random() * 1000;
-        // A board-wide clear still has at most 96 sparks, not 8 × 60.
-        const sparkBudget = Math.floor(96 / Math.max(1, plan.stones.size));
+        // Bounds a board-wide clear, not only the usual group of five.
+        const sparkBudget = Math.floor(MAX_PARTICLES / Math.max(1, plan.stones.size));
         for (const stone of plan.stones.values()) {
-            const count = Math.min(3 + Math.round(stone.strength * 5), sparkBudget);
+            const count = Math.min(5 + Math.round(stone.strength * 5), sparkBudget);
             // Each creature gets its own drift, not a rotated copy of an evenly
             // spaced burst. Individual particles have independent start/end headings
             // and curve controls; some peel sideways while others curl or float out.
@@ -245,7 +306,7 @@ export class ConnectionEffect {
             });
             this.stones.set(stone.index, {
                 ...stone,
-                appearance: { alpha: 1, scale: 1, stretch: 1, lift: 0 },
+                appearance: { alpha: 1, x: 0, lift: 0, turn: 0, width: 1, height: 1 },
                 sparks,
             });
         }
@@ -275,22 +336,14 @@ export class ConnectionEffect {
         const stone = this.stones.get(index);
         if (!stone) return null;
         const appearance = stone.appearance;
-        if (reduced) {
-            appearance.alpha = 1 - clamp(this.progress);
-            appearance.scale = 1;
-            appearance.stretch = 1;
-            appearance.lift = 0;
-        } else {
-            const local = clamp((this.progress - stone.arrival) / 0.62);
-            const crouch = Math.sin(clamp(local / 0.22) * Math.PI);
-            const hop = Math.sin(clamp((local - 0.16) / 0.5) * Math.PI);
-            const fade = clamp((local - 0.36) / 0.64);
-            const dissolve = fade * fade * (3 - 2 * fade);
-            appearance.alpha = 1 - dissolve;
-            appearance.scale = 1 - dissolve * 0.3;
-            appearance.stretch = 1 - crouch * 0.07 + hop * 0.045;
-            appearance.lift = hop * 0.07;
-        }
+        appearance.alpha = reduced ? 1 - clamp(this.progress) : 1;
+        appearance.x = appearance.lift = appearance.turn = 0;
+        appearance.width = appearance.height = 1;
+        if (reduced) return appearance;
+        const local = clamp((this.progress - stone.arrival) / 0.62);
+        const charge = clamp(local / CHARGE);
+        resize(appearance, 1 + 0.1 * smooth(charge));
+        if (charge === 1) EXITS[stone.color](appearance, clamp((local - CHARGE) / (1 - CHARGE)));
         return appearance;
     }
 

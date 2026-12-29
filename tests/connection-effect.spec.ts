@@ -79,6 +79,22 @@ test("larger groups increase intensity up to a cap, never duration", () => {
     expect(previous).toBe(1);
 });
 
+test("every kind of creature charges in place, then leaves in its own way", () => {
+    const exits = Array.from({ length: JOKER_COLOR + 1 }, (_, color) => {
+        const { grid, positions } = fixture();
+        const [first, second] = bent.map(cellIndex);
+        for (const pos of bent) grid[pos.row][pos.col].color = color;
+        const effect = new ConnectionEffect(positions, grid, bent[0]);
+        effect.advance(CONNECTION_DURATION_MS * 0.2);
+        expect(effect.appearance(first, false)!.width).toBeGreaterThan(1.05);
+        expect(effect.appearance(first, false)!.alpha).toBe(1);
+        expect(effect.appearance(second, false)!.width).toBeLessThan(effect.appearance(first, false)!.width);
+        effect.advance(CONNECTION_DURATION_MS * 0.25);
+        return JSON.stringify(effect.appearance(first, false));
+    });
+    expect(new Set(exits).size).toBe(JOKER_COLOR + 1);
+});
+
 test("reduced motion fades all stones together without scaling; progress is frame-rate independent", () => {
     const { grid, positions } = fixture();
     const slow = new ConnectionEffect(positions, grid);
@@ -88,7 +104,7 @@ test("reduced motion fades all stones together without scaling; progress is fram
     expect(slow.progress).toBeCloseTo(fast.progress);
     for (const index of positions) {
         const appearance = slow.appearance(index, true);
-        expect(appearance).toEqual({ alpha: 0.5, scale: 1, stretch: 1, lift: 0 });
+        expect(appearance).toEqual({ alpha: 0.5, x: 0, lift: 0, turn: 0, width: 1, height: 1 });
         expect(slow.appearance(index, false)).toBe(appearance);
     }
 });

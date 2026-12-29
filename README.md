@@ -30,7 +30,7 @@ Tests cover desktop Chromium and touch-emulated Chromium and WebKit at phone and
 
 - Click or tap a creature, then an empty destination. A clear path is required.
 - Hover over an empty destination to preview the path. Tapping a valid destination lights the route during movement; no hover is required.
-- Selecting a creature shows a short greeting and a steady halo. An unreachable destination fades amber without clearing the selection.
+- Selecting a creature makes it jump and shows a steady halo. An unreachable destination fades amber while the creature shakes its head; the selection stays.
 - Use arrow keys on the focused board to navigate, and Enter or Space to select. Escape deselects.
 - Tap the music icon or press M to mute. The gear opens inline volume and motion controls.
 - The restart arrow asks for inline confirmation. Settings and confirmation expand above the bottom toolbar. Nothing covers or locks the board.
@@ -41,11 +41,30 @@ Preferences, best scores, and the five-entry leaderboard stay in local storage. 
 
 The original hexagonal board fills phone width, bounded by available height in landscape. There is no circular frame. The default screen shows large scores, upcoming characters, and three icon controls. Move feedback remains available to screen readers without filling the screen with text.
 
-The supplied character artwork is packed into one transparent WebP atlas. Sandstone replaces Water so Ice is the only blue character. Sprite padding accounts for the full silhouette and animation bounds. The supplied elemental background is static; eight small CSS motes drift over it.
+The supplied character artwork is packed into one transparent WebP atlas. Sandstone replaces Water so Ice is the only blue character. A resting creature fits its well; jumps and exits may reach into neighboring wells. The supplied elemental background is static, with eight small CSS motes over it.
 
-Energy use takes priority over continuous animation. The canvas sleeps at rest, including while a creature is selected. Effects run at up to 30 fps with a maximum 2× pixel ratio. The center atom advances only while the board is already animating; pointer movement does not drive its clock. Hidden pages stop canvas work, CSS animations, and audio playback.
+### Animation
 
-Selection greetings last 320 ms; rejected destinations fade over 420 ms. Route and destination feedback reuse the movement frames. Clears keep the connecting lightning, add a small bounce and fade, and resume play after 620 ms. A decorative glow finishes within about one second of the clear starting. Each clear has at most 96 elemental particles, with independent curves and a separate drift for each creature. Shapes and halos are cached; randomness is sampled before drawing rather than on every frame. Reduced motion removes greetings and moving particles, uses steady route markers, and keeps opacity-only clear and rejection feedback.
+- **Select:** a small 420 ms jump that settles slightly raised.
+- **Move:** up to five low hops in 200 to 500 ms, with a light trail of the creature's own element and a small squash on landing.
+- **Clear:** lightning charges the group, then each kind leaves in its own way. Play resumes after 620 ms, and the glow fades within about a second. Each clear has at most 96 particles.
+- **Big clears:** six or more creatures add one thin shockwave. A combo counts as one extra creature.
+- **Arrive:** new creatures fade and grow in together over 222 ms.
+
+Reduced motion replaces all of this with steady markers and fades.
+
+### Energy use
+
+Saving battery takes priority over continuous animation.
+
+- Nothing on the page moves at rest, including while a creature is selected.
+- Creature movement runs at 60 fps. Fading trails and glows run at 30 fps. The pixel ratio is capped at 2.
+- The motes and the upcoming strip are CSS animations, which redraw the screen at its full rate. They move only while the canvas runs at 60 fps.
+- Hidden pages stop canvas work, CSS animations, and audio playback.
+
+Shapes and halos are cached. Clear effects sample randomness before drawing rather than on every frame.
+
+### Audio
 
 `track1.m4a` through `track4.m4a` play in order with eight-second equal-power crossfades, including track4 → track1. The recordings total 14 minutes 18 seconds; a full loop is about 13 minutes 46 seconds with the overlaps. Two media elements stream AAC rather than decoding whole songs into JavaScript audio buffers. After each fade, the silent element loads the next song. Defaults are 10% music and 50% effects; saved choices are preserved. Effects-only audio suspends after seven seconds of inactivity.
 
@@ -68,7 +87,9 @@ The original soundtrack pair is now tracks 1 and 3. `Quiet Rain.m4a` is track 2;
 
 - `src/game.ts`: original board, matching, pathfinding, and scoring rules.
 - `src/renderer.ts`: board materials, creature sprites, touch feedback, path previews, and effects.
-- `src/connection-effect.ts`: match timing, lightning, particle trajectories, and afterglow.
+- `src/motion.ts`: poses and timing for jumps, hops, landings, and refusals.
+- `src/connection-effect.ts`: match timing, lightning, creature exits, particle trajectories, and afterglow.
+- `src/shockwave.ts`: the ring that marks big clears.
 - `src/element-particles.ts`: cached elemental particle shapes and motion.
 - `src/main.ts`: turns, inline controls, and frame scheduling.
 - `src/characters.ts`: atlas loading and character identities.

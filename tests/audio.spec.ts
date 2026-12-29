@@ -136,6 +136,16 @@ test("muting or hiding during a crossfade resumes only the incoming track", asyn
             ),
         )
         .toBe(true);
+    // WebKit can stall a song restarted within milliseconds of the unlock's play and pause.
+    // A real crossfade comes minutes later, so let the first song get going.
+    await expect
+        .poll(() =>
+            page.evaluate(() => {
+                const [active, standby] = window.testMusicTracks;
+                return active.currentTime > 0.5 && standby.paused && !standby.seeking;
+            }),
+        )
+        .toBe(true);
     for (const [outgoing, reason] of [
         [0, "mute"],
         [1, "hidden"],

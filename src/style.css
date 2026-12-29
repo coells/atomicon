@@ -214,6 +214,8 @@ summary:active {
 .reduced-motion .next-dot {
     animation: none;
 }
+.resting .ambient-motes i,
+.resting .next-dot,
 .page-hidden .ambient-motes i,
 .page-hidden .next-dot {
     animation-play-state: paused;

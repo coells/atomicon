@@ -140,10 +140,13 @@ test("restarting during a lightning clear cancels its pending removal", async ({
     await page.clock.pauseAt(Date.now() + 1000);
     await choose(page, { row: 0, col: 8 });
     await expect
-        .poll(async () => {
-            await page.clock.runFor(50);
-            return page.locator("#score").textContent();
-        })
+        .poll(
+            async () => {
+                await page.clock.runFor(50);
+                return page.locator("#score").textContent();
+            },
+            { intervals: [10] },
+        )
         .toBe("10");
     await expect(page.locator("#game-canvas")).toHaveAttribute("aria-busy", "true");
     await expect(page.locator("#space-count")).toHaveText("54");

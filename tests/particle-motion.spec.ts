@@ -85,7 +85,7 @@ test("each stone has distinct particle paths, fresh clears vary, and drawing use
     });
     expect(result).toEqual({
         distinctStones: 5,
-        counts: Array.from({ length: 5 }, () => [3, 3, 3]),
+        counts: Array.from({ length: 5 }, () => [5, 5, 5]),
         repeatable: true,
         scalesWithBoard: true,
         sameSeed: true,

@@ -7,45 +7,57 @@ declare global {
             loop: FrameLoop;
             paints: number;
             callbacks: number;
-            active: boolean;
+            rate: number;
             invalidateDuringPaint: boolean;
         };
     }
 }
 
-for (const refreshHz of [60, 120]) {
-    test(`30 Hz animation cadence without display-rate polling on a ${refreshHz} Hz screen`, async ({ page }) => {
+for (const [refreshHz, rate] of [
+    [60, 60],
+    [120, 60],
+    [60, 30],
+    [120, 30],
+]) {
+    test(`${rate} fps animation and no polling at rest on a ${refreshHz} Hz screen`, async ({ page }) => {
         await page.clock.install();
         await page.goto("/");
         await page.clock.runFor(1000);
-        await page.evaluate(async (hz) => {
-            const moduleUrl = "/src/frame-loop.ts";
-            const { FrameLoop }: typeof import("../src/frame-loop") = await import(moduleUrl);
-            // Emulate display refresh independently of Playwright's fixed rAF clock.
-            window.requestAnimationFrame = (callback) => {
-                const now = performance.now();
-                const frameTime = ((Math.floor(now / (1000 / hz)) + 1) * 1000) / hz;
-                return window.setTimeout(
-                    () => {
-                        window.frameLoopTest.callbacks++;
-                        callback(frameTime);
-                    },
-                    Math.max(1, frameTime - now),
-                );
-            };
-            window.cancelAnimationFrame = (id) => window.clearTimeout(id);
-            const loop = new FrameLoop(() => {
-                const state = window.frameLoopTest;
-                state.paints++;
-                if (state.invalidateDuringPaint) {
-                    state.invalidateDuringPaint = false;
-                    loop.request();
-                }
-                return state.active;
-            });
-            window.frameLoopTest = { loop, paints: 0, callbacks: 0, active: true, invalidateDuringPaint: false };
-            loop.request();
-        }, refreshHz);
+        await page.evaluate(
+            async ([hz, rate]) => {
+                const moduleUrl = "/src/frame-loop.ts";
+                const { FrameLoop }: typeof import("../src/frame-loop") = await import(moduleUrl);
+                // Emulate display refresh independently of Playwright's fixed rAF clock.
+                // Fake timers round down, so never deliver the same display frame twice.
+                let delivered = 0;
+                window.requestAnimationFrame = (callback) => {
+                    const now = performance.now();
+                    const frame = Math.max(delivered, Math.floor(now / (1000 / hz))) + 1;
+                    const frameTime = (frame * 1000) / hz;
+                    return window.setTimeout(
+                        () => {
+                            delivered = frame;
+                            window.frameLoopTest.callbacks++;
+                            callback(frameTime);
+                        },
+                        Math.max(1, frameTime - now),
+                    );
+                };
+                window.cancelAnimationFrame = (id) => window.clearTimeout(id);
+                const loop = new FrameLoop(() => {
+                    const state = window.frameLoopTest;
+                    state.paints++;
+                    if (state.invalidateDuringPaint) {
+                        state.invalidateDuringPaint = false;
+                        loop.request();
+                    }
+                    return state.rate;
+                });
+                window.frameLoopTest = { loop, paints: 0, callbacks: 0, rate, invalidateDuringPaint: false };
+                loop.request();
+            },
+            [refreshHz, rate],
+        );
         await page.clock.runFor(1000);
         const counts = () =>
             page.evaluate(() => ({ paints: window.frameLoopTest.paints, callbacks: window.frameLoopTest.callbacks }));
@@ -56,14 +68,14 @@ for (const refreshHz of [60, 120]) {
             loop.setPaused(true);
             return { paints, callbacks };
         });
-        expect(active.paints).toBeGreaterThanOrEqual(28);
-        expect(active.paints).toBeLessThanOrEqual(32);
-        expect(active.callbacks).toBe(active.paints);
+        expect(active.paints).toBeGreaterThanOrEqual(rate * 0.93);
+        expect(active.paints).toBeLessThanOrEqual(rate * 1.07);
+        expect(active.callbacks).toBeLessThanOrEqual((active.paints + 1) * (refreshHz / rate));
         await page.clock.runFor(10000);
         expect(await counts()).toEqual(active);
         await page.evaluate(() => {
             const state = window.frameLoopTest;
-            state.active = false;
+            state.rate = 0;
             state.loop.setPaused(false);
             state.loop.setPaused(true); // also cancel an already queued rAF
         });
@@ -81,7 +93,6 @@ for (const refreshHz of [60, 120]) {
         await page.clock.runFor(100);
         const settled = await counts();
         expect(settled.paints - active.paints).toBe(2);
-        expect(settled.callbacks).toBe(settled.paints);
         await page.clock.runFor(10000);
         expect(await counts()).toEqual(settled);
 

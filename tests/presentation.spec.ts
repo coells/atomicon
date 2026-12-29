@@ -246,16 +246,22 @@ for (const reducedMotion of ["reduce", "no-preference"] as const) {
             );
         });
         await expect(page.locator("#message")).toContainText("Sun selected");
-        // Allow the 320 ms greeting and its final settled frame to complete.
-        await page.clock.runFor(450);
+        // Allow the jump and its final settled frame to complete.
+        await page.clock.runFor(800);
         const counts = () => page.evaluate(() => [window.testFrames, window.testPaints]);
         const before = await counts();
         await page.clock.runFor(10000);
         const after = await counts();
         expect(after).toEqual(before);
         if (reducedMotion === "reduce") expect(await page.evaluate(() => document.getAnimations().length)).toBe(0);
+        // Nothing on the page may keep the screen redrawing while the player thinks.
+        await expect
+            .poll(() =>
+                page.evaluate(() => document.getAnimations().every((animation) => animation.playState === "paused")),
+            )
+            .toBe(true);
         await page.locator("#game-canvas").press("Escape");
-        await page.clock.runFor(100);
+        await page.clock.runFor(400);
         const awakened = await counts();
         expect(awakened[1]).toBeGreaterThan(after[1]);
         await page.clock.runFor(10000);

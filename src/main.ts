@@ -66,10 +66,14 @@ class AtomiconGame {
     private messageEl = element("message");
     private nextDots = Array.from({ length: PREVIEW_SIZE }, (_, i) => canvasElement(`next${i}`));
     private frames = new FrameLoop((now) => {
-        const wasBusy = this.renderer.isBusy();
+        const before = this.renderer.frameRate();
         this.renderer.draw(this.grid, now);
         // Paint once more after completion so removed stones cannot linger.
-        return wasBusy || this.renderer.isBusy();
+        const rate = Math.max(before, this.renderer.frameRate());
+        // CSS motion redraws the screen at its full rate, so it may only accompany
+        // frames the board needs anyway. Otherwise it drains a phone while the player thinks.
+        document.body.classList.toggle("resting", rate < 60);
+        return rate;
     });
     private restartConfirm = element("restart-confirm");
 
@@ -343,7 +347,7 @@ class AtomiconGame {
         }
         this.pendingRemove = toRemove;
         this.phase = "remove";
-        this.renderer.startRemoveAnimation(toRemove, this.grid, origin);
+        this.renderer.startRemoveAnimation(toRemove, this.grid, origin, this.combo);
         const tier = toRemove.size >= 8 ? 3 : toRemove.size >= 7 ? 2 : 1;
         this.sound.effect("clear", Math.max(this.combo, tier));
         this.setMessage(
