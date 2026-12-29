@@ -49,13 +49,16 @@ for (const refreshHz of [60, 120]) {
         await page.clock.runFor(1000);
         const counts = () =>
             page.evaluate(() => ({ paints: window.frameLoopTest.paints, callbacks: window.frameLoopTest.callbacks }));
-        const active = await counts();
+        // Pause with a delayed frame pending: neither timers nor rAF may paint.
+        // Count in the same step, because the installed clock also follows real time.
+        const active = await page.evaluate(() => {
+            const { loop, paints, callbacks } = window.frameLoopTest;
+            loop.setPaused(true);
+            return { paints, callbacks };
+        });
         expect(active.paints).toBeGreaterThanOrEqual(28);
         expect(active.paints).toBeLessThanOrEqual(32);
         expect(active.callbacks).toBe(active.paints);
-
-        // Pause with a delayed frame pending: neither timers nor rAF may paint.
-        await page.evaluate(() => window.frameLoopTest.loop.setPaused(true));
         await page.clock.runFor(10000);
         expect(await counts()).toEqual(active);
         await page.evaluate(() => {

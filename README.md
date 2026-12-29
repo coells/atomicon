@@ -4,7 +4,7 @@ A hexagonal puzzle about connecting five creatures of the same kind. Groups can 
 
 ## Run locally
 
-Requires Node.js 20.19+ (or 22.12+) and pnpm 10.
+Requires Node.js 22.12+ and pnpm 10.
 
 ```sh
 pnpm install
